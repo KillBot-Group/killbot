@@ -13,7 +13,7 @@ shopt -s nullglob
 
 # ================== DEFAULT SETTINGS ==================
 # These values are overridden from the config if it exists
-#DEFAULT_LOG_FILES="/var/log/apache2/*.access.log"
+#DEFAULT_LOG_FILES="/var/log/apache2/*.access.log*"
 DEFAULT_LOG_FILES="/var/log/nginx/access.log"
 DEFAULT_THRESHOLD24=2000
 DEFAULT_THRESHOLD16=5000
@@ -115,8 +115,14 @@ DEBUG_LOG="/var/log/killbot/subnet-debug.log"
 STATS_LOG="/var/log/killbot/subnet-stats.log"
 IPTABLES_CHAIN="INPUT"
 PIDFILE="/tmp/subnet-monitor.pid"
-BAN_FILE="/tmp/subnet_bans"
+BAN_FILE="/var/log/killbot/subnet_bans"
 IPTABLES_COMMENT_TAG="subnet-monitor"
+mkdir -p /var/log/killbot 2>/dev/null
+if [ ! -s "$BAN_FILE" ] && [ -s /tmp/subnet_bans ]; then
+    cp /tmp/subnet_bans "$BAN_FILE" 2>/dev/null || true
+fi
+touch "$BAN_FILE" 2>/dev/null || true
+chmod 644 "$BAN_FILE" 2>/dev/null || true
 
 # One log pass per run: raw IPs in the LOG_WINDOW_SECONDS window (default DEFAULT_LOG_WINDOW_SECONDS)
 # and summary lines "count subnet mask" + associative maps SUBNET_MON_AGG_* (sum over all LOG_FILES).
@@ -265,6 +271,11 @@ validate_access_logs_format() {
         if [ ! -s "$f" ]; then
             continue
         fi
+        # Rotated gzip archives are not the live access log. Skip by name so
+        # grep does not scan the compressed file.
+        case "$f" in
+            *.gz|*.gz-*|*.gzip|*.bz2|*.xz) continue ;;
+        esac
 
         sample=$(grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' "$f" 2>/dev/null) || sample=""
         if [ -z "$sample" ] || ! echo "$sample" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ - - \[[0-9]{2}/[A-Za-z]{3}/[0-9]{4}:[0-9]{2}:[0-9]{2}:[0-9]{2} [+-][0-9]{4}\]'; then
@@ -387,12 +398,11 @@ unban_old_subnets() {
             local duration_str=$(format_duration "$time_passed")
             echo "$(date): Unbanning $subnet (elapsed $duration_str)" >> "$UNBAN_LOG"
 
-            # Remove from iptables (check via -n cache; re-read rule numbers on each delete)
+            # Remove only our rules. scanner-404.sh uses the same chain with another comment.
             if grep -qF -- "$subnet" <<< "$SUBNET_MON_IPTABLES_LIST"; then
-                # Find and delete all rules for this subnet
                 while true; do
                     local rule_num=$(sudo iptables -L "$IPTABLES_CHAIN" --line-numbers -n 2>/dev/null | \
-                                   grep "$subnet" | head -1 | awk '{print $1}')
+                                   grep -F "$subnet" | grep -F "subnet-monitor" | head -1 | awk '{print $1}')
                     [ -z "$rule_num" ] && break
 
                     sudo iptables -D "$IPTABLES_CHAIN" "$rule_num" 2>/dev/null && \
@@ -412,6 +422,7 @@ unban_old_subnets() {
 
     # Replace the ban file
     mv "$temp_file" "$BAN_FILE"
+    chmod 644 "$BAN_FILE" 2>/dev/null || true
 
     if [ $unban_count -gt 0 ]; then
         echo "$(date): Total subnets unbanned: $unban_count" >> "$UNBAN_LOG"
@@ -955,6 +966,7 @@ clear_all_bans() {
         $4 == "DROP" {
             src = $9
             line = $0
+            if (line ~ /scanner-404/) next
             if (line ~ /subnet-monitor/) { print line; next }
             if (src ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/(24|16)$/) { print line; next }
             if (src ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) { print line; next }

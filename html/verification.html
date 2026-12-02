@@ -23,6 +23,15 @@ if ($kb_cli_host === false) {
     $kb_cli_host = (isset($argc) && $argc > 4) ? $argv[4] : '';
 }
 
+$kb_cli_uri = getenv('KB_CLI_URI');
+$kb_cli_referer = getenv('KB_CLI_REFERER');
+if (is_string($kb_cli_uri) && $kb_cli_uri !== '') {
+    $_SERVER['REQUEST_URI'] = $kb_cli_uri;
+}
+if (is_string($kb_cli_referer) && $kb_cli_referer !== '') {
+    $_SERVER['HTTP_REFERER'] = $kb_cli_referer;
+}
+
 $kb_domain_host = ($kb_cli_host !== null && $kb_cli_host !== '') ? $kb_cli_host : ($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? '');
 $kb_domain_host = strtolower($kb_domain_host);
 $kb_domain_host = preg_replace('/:\d+$/', '', $kb_domain_host);
@@ -44,12 +53,13 @@ $kb_inline_cn_js = (bool) $kb_inline_cn_js;
 if (!isset($kb_windows_1251_domains) || !is_array($kb_windows_1251_domains)) {
     $kb_windows_1251_domains = [];
 }
-if (!isset($kb_extra_server)) {
-    $kb_extra_server = '{domain}/';
+if (!isset($kb_localhost_use) && isset($kb_extra_server_used)) {
+    $kb_localhost_use = $kb_extra_server_used;
 }
-if (!isset($kb_extra_server_used)) {
-    $kb_extra_server_used = false;
+if (!isset($kb_localhost_use)) {
+    $kb_localhost_use = false;
 }
+$kb_localhost_use = (bool) $kb_localhost_use;
 if (!isset($kb_reserved_server) || $kb_reserved_server === '') {
     if (!empty($kb_default_server)) {
         $kb_reserved_server = $kb_default_server;
@@ -157,59 +167,30 @@ $kb_servers = $kb_servers_default;
 $global_checked_file = '/opt/killbot/settings/killbot_revers_checked';
 $legacy_global_checked_file = '/opt/killbot/killbot_revers_checked';
 
+$from_global = kb_read_servers_from_checked_file($global_checked_file);
+if ($from_global === []) {
+    $from_global = kb_read_servers_from_checked_file($legacy_global_checked_file);
+}
+
 if ($site_domain !== null) {
     $site_checked_file = "/opt/killbot/settings/{$site_domain}/killbot_revers_checked";
     $from_site = kb_read_servers_from_checked_file($site_checked_file);
-    if ($from_site !== []) {
+    if (count($from_site) === 1) {
+        $kb_servers = array_values(array_unique(array_merge($from_site, $from_global)));
+        if ($kb_servers === []) {
+            $kb_servers = $kb_servers_default;
+        }
+    } elseif ($from_site !== []) {
         $kb_servers = $from_site;
-    } else {
-        $from_global = kb_read_servers_from_checked_file($global_checked_file);
-        if ($from_global === []) {
-            $from_global = kb_read_servers_from_checked_file($legacy_global_checked_file);
-        }
-        if ($from_global !== []) {
-            $kb_servers = $from_global;
-        }
-    }
-} else {
-    $from_global = kb_read_servers_from_checked_file($global_checked_file);
-    if ($from_global === []) {
-        $from_global = kb_read_servers_from_checked_file($legacy_global_checked_file);
-    }
-    if ($from_global !== []) {
+    } elseif ($from_global !== []) {
         $kb_servers = $from_global;
     }
+} elseif ($from_global !== []) {
+    $kb_servers = $from_global;
 }
 
-function kb_expand_extra_server(string $template, string $host): string
-{
-    $host = strtolower(trim($host));
-    $host = preg_replace('#:\d+$#', '', $host) ?? $host;
-    $host = preg_replace('#^https?://#', '', $host) ?? $host;
-    $host = rtrim($host, '/');
-    if ($host === '' || trim($template) === '') {
-        return '';
-    }
-    $value = str_replace(['{domain}', '{host}'], $host, $template);
-    $value = trim($value);
-    if ($value === '') {
-        return '';
-    }
-    if (preg_match('#^https?://#i', $value)) {
-        return rtrim($value, '/');
-    }
-    if (str_starts_with($value, '/')) {
-        return ($value === '/') ? '/' : rtrim($value, '/');
-    }
-    return rtrim('https://' . ltrim($value, '/'), '/');
-}
-
-$kb_extra_url = '';
-if ($kb_extra_server_used) {
-    $kb_extra_url = kb_expand_extra_server((string) $kb_extra_server, (string) $kb_domain_host);
-}
-if ($kb_extra_url !== '') {
-    array_unshift($kb_servers, $kb_extra_url);
+if ($kb_localhost_use && preg_match('#^[a-z0-9.-]+$#', (string) $kb_domain_host)) {
+    array_unshift($kb_servers, 'https://' . $kb_domain_host);
     $kb_servers = array_values(array_unique($kb_servers));
 }
 
@@ -489,30 +470,16 @@ $captcha_code = ($captcha_type === 'straight') ? $captcha_code_straight : $captc
  * ========================================================= */
 
 
-$ips = array();
-
-$cliForwardedFor = $kb_cli_xff;
-$cliRemoteAddr = $kb_cli_ip;
-$user_agent = $kb_cli_ua;
-
-$httpXForwardedFor = isset($_SERVER['HTTP_X_FORWARDED_FOR']) 
-    ? $_SERVER['HTTP_X_FORWARDED_FOR'] 
-    : $cliForwardedFor;
-
-$remoteAddr = isset($_SERVER['REMOTE_ADDR']) 
-    ? $_SERVER['REMOTE_ADDR'] 
-    : $cliRemoteAddr;
-
-$user_agent = isset($_SERVER['HTTP_USER_AGENT']) 
-    ? $_SERVER['HTTP_USER_AGENT'] 
-    : $user_agent;
-    
-if (!empty($httpXForwardedFor)) {
-    $ips = explode(",", (string) $httpXForwardedFor);
+$remoteAddr = $_SERVER['REMOTE_ADDR'] ?? '';
+$user_agent = $_SERVER['HTTP_USER_AGENT'] ?? '';
+if (PHP_SAPI === 'cli') {
+    $remoteAddr = $kb_cli_ip ?: $remoteAddr;
+    $user_agent = $kb_cli_ua ?? $user_agent;
+    if (!filter_var($remoteAddr, FILTER_VALIDATE_IP)) {
+        $remoteAddr = trim(explode(',', (string) $kb_cli_xff, 2)[0]);
+    }
 }
-
-$real_remote_addr = (string) (!empty($ips[0]) ? $ips[0] : ($remoteAddr ?? ''));
-$user_agent = (string) ($user_agent ?? '');
+$real_remote_addr = filter_var($remoteAddr, FILTER_VALIDATE_IP) ?: '';
 
 if (!class_exists('KbCnJsEmbeddedStop', false)) {
     class KbCnJsEmbeddedStop extends Exception {}
@@ -602,7 +569,7 @@ function kb_exec_local_cn_js(string $file, array $get): string
     return $out;
 }
 
-$kb_cn_js_file = '/var/www/html/data.killbot.ru/js/cn.js';
+$kb_cn_js_file = __DIR__ . '/cn.js';
 $kb_cn_js_available = !empty($kb_inline_cn_js) && is_readable($kb_cn_js_file);
 $kb_inline_cn_session = '';
 $kb_inline_referer = '';
@@ -999,6 +966,7 @@ var kbYandexMetrika="";
 var kbYandexMetrikaInitAllow="1";
 var kbTimeout=0;
 var kbSliderTimeout=5000;
+var kbDataReceivedWait=6000;
 var kbCounterNotLoadedIsBot="1";
 var kbCutCounterIsBot="1";
 var kbMetrikaDisableForBots="0";  
@@ -1020,6 +988,12 @@ var kbPrivacyText=<?=json_encode($kb_privacy_text, JSON_UNESCAPED_SLASHES | JSON
 var kbPrivacyTextEn=<?=json_encode($kb_privacy_text_en, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)?>;
 var kbPrivacyTextZh=<?=json_encode($kb_privacy_text_zh, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)?>;
 var kbTriedReservedServer=false;
+var kbConnectAttempts=0;
+var kbConnectAttemptMax=10;
+var kbConnectGiveUp=false;
+var kbLocalhostUse=<?= !empty($kb_localhost_use) ? 'true' : 'false' ?>;
+var kbPendingCnUri='';
+var kbCnSwitching=false;
 if (typeof kbFailedServers === 'undefined') {
 var kbFailedServers=[];
 }
@@ -1155,9 +1129,28 @@ function kbIsFailedServer(url) {
     return !url || kbFailedServers.indexOf(url) !== -1;
 }
 
+function kbShiftedServer(servers, offset) {
+  var list = [];
+  var i, u;
+  for (i = 0; i < (servers || []).length; i++) {
+    u = kbResolveServerUrl(servers[i]);
+    if (u && list.indexOf(u) === -1) {
+      list.push(u);
+    }
+  }
+  if (!list.length) {
+    return '';
+  }
+  var off = parseInt(offset, 10) || 0;
+  if (off < 0) {
+    off = 0;
+  }
+  return list[off % list.length];
+}
+
 function kbGetFastestServer(servers) {
   var sameOrigin = kbFindCurrentSiteServer(servers);
-  if (sameOrigin && !kbIsFailedServer(sameOrigin)) {
+  if (sameOrigin && !kbIsFailedServer(sameOrigin) && kbFastestPingDone) {
     return Promise.resolve(sameOrigin);
   }
 
@@ -1221,6 +1214,32 @@ function kbGetFastestServer(servers) {
       }
     }, 6050);
   });
+}
+
+function kbPickFirstServer(servers) {
+  if (kbLocalhostUse) {
+    var localServer = kbFindCurrentSiteServer(servers);
+    if (!localServer) {
+      localServer = kbResolveServerUrl(location.protocol + '//' + location.host);
+    }
+    if (localServer && !kbIsFailedServer(localServer)) {
+      return localServer;
+    }
+  }
+  if ((typeof kbDNSTry !== 'undefined') && kbDNSTry > 0 && typeof kbShiftedServer === 'function') {
+    var shiftedStart = kbShiftedServer(servers, kbDNSTry);
+    if (shiftedStart && !kbIsFailedServer(shiftedStart)) {
+      return shiftedStart;
+    }
+  }
+  var i, u;
+  for (i = 0; i < (servers || []).length; i++) {
+    u = kbResolveServerUrl(servers[i]);
+    if (u && !kbIsFailedServer(u)) {
+      return u;
+    }
+  }
+  return kbResolveServerUrl(kbReservedServer);
 }
 
 function kbEvenSecond() {
@@ -1323,10 +1342,15 @@ function kbGetNextAvailableServer(currentServer) {
     }
 
     var list = kbBackupServers || [];
+    var shifted = kbShiftedServer(list, kbDNSTry);
+    if (shifted && shifted !== reserved && shifted !== currentServer && !kbIsFailedServer(shifted)) {
+        kbImageURL = kbGetImageUrl(shifted);
+        return shifted;
+    }
     var i, next;
     for (i = 0; i < list.length; i++) {
         next = kbResolveServerUrl(list[i]);
-        if (next && next !== reserved && !kbIsFailedServer(next)) {
+        if (next && next !== reserved && next !== currentServer && !kbIsFailedServer(next)) {
             kbImageURL = kbGetImageUrl(next);
             return next;
         }
@@ -1340,45 +1364,148 @@ function kbGetNextAvailableServer(currentServer) {
     return kbReservedServer;
 }
 
+function kbRotationServers() {
+    var reserved = kbResolveServerUrl(kbReservedServer);
+    var list = [];
+    var i, u;
+    var src = kbBackupServers || [];
+    for (i = 0; i < src.length; i++) {
+        u = kbResolveServerUrl(src[i]);
+        if (!u || u === reserved || list.indexOf(u) !== -1) continue;
+        list.push(u);
+    }
+    if (reserved) list.push(reserved);
+    return list;
+}
+
+function kbShowConnectionError() {
+    if (kbConnectGiveUp) return;
+    kbConnectGiveUp = true;
+    if (!kbRes || typeof kbRes !== 'object') kbRes = {};
+    kbRes.UserID = 0;
+    var html = '';
+    try { html = kbGetDNSHtml(); } catch (e) { html = ''; }
+    try { kbTeardownVerification(); } catch (e2) {}
+    if (!html) return;
+    document.open();
+    document.write(html);
+    document.close();
+}
+
 function kbPickNextBackend(onNext) {
     if (typeof onNext !== 'function') {
         onNext = function () {};
+    }
+    if (kbConnectGiveUp) {
+        onNext('');
+        return;
     }
     var failed = kbResolveServerUrl(kbServerURL);
     if (failed && kbFailedServers.indexOf(failed) === -1) {
         kbFailedServers.push(failed);
     }
+    kbConnectAttempts++;
+    if (kbConnectAttempts >= kbConnectAttemptMax) {
+        kbShowConnectionError();
+        onNext('');
+        return;
+    }
+    var list = kbRotationServers();
+    if (!list.length) {
+        kbShowConnectionError();
+        onNext('');
+        return;
+    }
+    var current = kbResolveServerUrl(kbServerURL);
+    var idx = list.indexOf(current);
+    var next = list[(idx + 1) % list.length];
+    kbDNSTry++;
+    kbServerURL = next;
+    kbImageURL = kbGetImageUrl(next);
+    onNext(next);
+}
 
-    function done(nextServer) {
-        nextServer = kbResolveServerUrl(nextServer);
-        if (!nextServer || kbIsFailedServer(nextServer)) {
-            nextServer = kbResolveServerUrl(kbReservedServer);
-        }
-        if (!nextServer || kbIsFailedServer(nextServer)) {
-            onNext('');
+function kbCnUriForServer(uri, server) {
+    var next = String(uri || '');
+    var srv = encodeURIComponent(server || '');
+    if (/[?&]srv=/.test(next)) {
+        next = next.replace(/([?&]srv=)[^&]*/, '$1' + srv);
+    } else if (srv) {
+        next += (next.indexOf('?') >= 0 ? '&' : '?') + 'srv=' + srv;
+    }
+    return next;
+}
+
+function kbConnectToServer(uri) {
+    kbPendingCnUri = String(uri || '').replace(/&rmd[\d.]+$/, '');
+    kbSendErrors();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6000);
+    var existing = document.getElementById('kb-c');
+    if (existing && existing.parentNode) {
+        existing.parentNode.removeChild(existing);
+    }
+
+    fetch(kbServerURL + kbCnUriForServer(kbPendingCnUri, kbServerURL) + "&rmd" + Math.random(), {
+            signal: controller.signal,
+            referrerPolicy: 'origin'
+        })
+        .then(response => {
+            clearTimeout(timeoutId);
+            if (!response.ok) throw new Error('Network response was not ok');
+            return response.text();
+        })
+        .then(text => {
+            clearTimeout(timeoutId);
+                        if (window.kbVerificationTeardownDone) return;
+                        var trimmed = (text || '').replace(/^\uFEFF/, '').trim();
+                        if (!trimmed || trimmed.charAt(0) === '<') {
+                            throw new Error('KillBot server returned HTML instead of script');
+                        }
+                        var kbTS = document.createElement('script');
+                        kbTS.text = text;
+                        kbTS.id = "kb-c";
+                        try {
+                            document.head.appendChild(kbTS);
+                        } catch (injectErr) {
+                            kbErrors.push({message: injectErr.message,stack: injectErr.stack,name: injectErr.name});
+                            kbSendErrors();
+                        }
+                    })
+                    .catch(error => {
+                        clearTimeout(timeoutId);
+                        kbErrors.push({message: error.message,stack: error.stack,name: error.name});
+                        kbSendErrors();
+                        document.dispatchEvent(new CustomEvent("kbDataReceived", {
+                            detail: JSON.stringify({ error: true, m: "cn.js fetch failed" })
+                        }));
+                    });
+}
+
+function kbStartCnFailover(afterGiveUp) {
+    if (kbConnectGiveUp) {
+        return true;
+    }
+    if (kbCnSwitching) {
+        return true;
+    }
+    if (!kbPendingCnUri) {
+        return false;
+    }
+    kbCnSwitching = true;
+    kbPickNextBackend(function (next) {
+        kbCnSwitching = false;
+        if (!next) {
+            if (typeof afterGiveUp === 'function') {
+                afterGiveUp();
+            }
             return;
         }
-        kbServerURL = nextServer;
-        kbImageURL = kbGetImageUrl(nextServer);
-        onNext(nextServer);
-    }
-
-    var reserved = kbResolveServerUrl(kbReservedServer);
-    var rest = (kbBackupServers || []).filter(function (s) {
-        return !kbIsFailedServer(s);
+        kbRes = null;
+        kbFireDataReceived();
+        kbConnectToServer(kbPendingCnUri);
     });
-
-    if (!rest.length || kbFailedServers.length > 10) {
-        done(reserved);
-        return;
-    }
-
-    if (!kbFastestPingDone) {
-        kbGetFastestServer(rest).then(done);
-        return;
-    }
-
-    done(kbGetNextAvailableServer(kbServerURL));
+    return true;
 }
 
 window['kbPlJsOnCnFail'] = function (retryFn) {
@@ -2534,23 +2661,38 @@ function kbFireDataReceived(){
                                 })
         });
         document.dispatchEvent(event);
-    }, 2 * kbSliderTimeout+5000);
+    }, kbDataReceivedWait);
 }
 
 function kbOnDataReceived(event) {
     if (window.kbVerificationTeardownDone) return;
+    if (kbConnectGiveUp) return;
+    if (kbCnSwitching) return;
     if (kbRes != null) return;
     var em = "";
+    var parsed = null;
     try {
         if (event.detail){
-            kbRes = JSON.parse(event.detail);
+            parsed = JSON.parse(event.detail);
         }
     } catch (error) {
         em = error.message + "; " + event.detail;
         kbErrors.push({message: error.message,stack: error.stack,name: error.name});
         kbSendErrors();
-        kbRes = null;
+        parsed = null;
     }
+    if (parsed == null || parsed.error === true || parsed.error === 'true' || parsed.kbWr === 1) {
+        if (kbStartCnFailover(function () {
+            kbRes = parsed;
+            setTimeout(function() {
+                if (window.kbVerificationTeardownDone) return;
+                processKillBotResult(em, true);
+            }, kbTimeout);
+        })) {
+            return;
+        }
+    }
+    kbRes = parsed;
     setTimeout(function() {
         if (window.kbVerificationTeardownDone) return;
         processKillBotResult(em, true);
@@ -2684,13 +2826,15 @@ if (window.kbTitleVerification==true) {
     if (!kbServerURL){
         
         kbServers = kbResolveServerList(<?php echo $kb_servers_json; ?>);
-        
-        kbServerURL = await kbGetFastestServer(kbServers);
-    }    
-    
-    kbImageURL = kbGetImageUrl(kbServerURL);
-    
+        if (kbLocalhostUse) {
+            kbServerURL = kbPickFirstServer(kbServers);
+        }
+    }
+
     kbBackupServers = kbResolveServerList(kbServers);
+    if (kbServerURL) {
+        kbImageURL = kbGetImageUrl(kbServerURL);
+    }
     
     kbYandexMetrikaInit = false;
     if (kbYandexMetrikaInitAllow == false) kbYandexMetrikaInit = true;
@@ -2765,84 +2909,56 @@ if (window.kbTitleVerification==true) {
                 //kbC = kbGC("kbSession");
             }
 
-            function kbConnectToServer(uri) {
-                kbSendErrors();
-                const controller = new AbortController();
-                const timeoutId = setTimeout(() => controller.abort(), 6000);
-
-                fetch(kbServerURL + uri, {
-                        signal: controller.signal
-                    })
-                    .then(response => {
-                        clearTimeout(timeoutId);
-                        if (!response.ok) throw new Error('Network response was not ok');
-                        return response.text(); 
-                    })
-                    .then(text => {
-                        clearTimeout(timeoutId);
-                        if (window.kbVerificationTeardownDone) return;
-                        var trimmed = (text || '').replace(/^\uFEFF/, '').trim();
-                        if (!trimmed || trimmed.charAt(0) === '<') {
-                            throw new Error('KillBot server returned HTML instead of script');
-                        }
+            function kbLaunchCn() {
+                if (!kbServerURL) {
+                    kbServerURL = kbResolveServerUrl(kbReservedServer);
+                }
+                kbImageURL = kbGetImageUrl(kbServerURL);
+                kbFireDataReceived();
+                let lv = 0;
+                if (kbID=="ogRSmG5"){
+                    const encoder = new TextEncoder();
+                    firstScript = document.body.querySelector('script');
+                    let h = '';
+                    if (firstScript) {
+                        h = firstScript.textContent.replace(/[^A-Za-z]/g, '');
+                    }
+                    scr = document.head.getElementsByTagName('script').length + ((window.kbSpinner == null)?1:0);
+                    lv=h.length+((scr==3)?0:1);
+                }
+                var kbHashStr = (typeof kbKey === 'string') ? kbKey : (kbDNS ? 'dns' : '');
+                var kbSrv = kbServerURL;
+                kbPendingCnUri = "/js/cn.js?hash_str=" + kbHashStr + "&p=" + btoa(kbIP) +
+                        "&r=" + btoa(document.referrer) + "&url=" + btoa(location.href) +
+                        "&c=" + kbC + "&kbUserID=" + kbUserID + "&lv=" + lv + "&v=0" +
+                        "&png=" + kbPageTs +
+                        "&srv=" + encodeURIComponent(kbSrv);
+<?php if ($kb_cn_js_available): ?>
+                if (kbInlineCnScript) {
+                    kbPendingCnUri = '';
+                    if (!window.kbVerificationTeardownDone) {
                         var kbTS = document.createElement('script');
-                        kbTS.text = text;
+                        kbTS.text = kbInlineCnScript;
                         kbTS.id = "kb-c";
-                        document.head.appendChild(kbTS);                    
-                        kbTS.onerror = function() {                        
-                            kbTryBackupServer(uri);
-                        };        
-                        kbTS.onload = function() {
-
-                        };
-                    })
-                    .catch(error => {                    
-                        clearTimeout(timeoutId);                                      
-                        kbErrors.push({message: error.message,stack: error.stack,name: error.name});
-                        kbSendErrors();
-                        kbTryBackupServer(uri);
-                    });
-
-                function kbTryBackupServer(uri) {
-                    kbPickNextBackend(function (next) {
-                        if (!next) return;
-                        kbConnectToServer(uri);
-                    });
-                }
-            }
-
-            kbFireDataReceived();
-            let lv = 0;
-            if (kbID=="ogRSmG5"){
-                const encoder = new TextEncoder();     
-                firstScript = document.body.querySelector('script');
-                let h = '';
-                if (firstScript) {                
-                    h = firstScript.textContent.replace(/[^A-Za-z]/g, '');
-                } 
-                scr = document.head.getElementsByTagName('script').length + ((window.kbSpinner == null)?1:0);
-                lv=h.length+((scr==3)?0:1);
-            }
-            var kbHashStr = (typeof kbKey === 'string') ? kbKey : (kbDNS ? 'dns' : '');
-            var kbSrv = kbServerURL || (location.protocol + '//' + location.host);
+                        document.head.appendChild(kbTS);
+                    }
+                } else {
+<?php endif; ?>
+                kbConnectToServer(kbPendingCnUri + "&rmd" + Math.random());
 <?php if ($kb_cn_js_available): ?>
-            if (kbInlineCnScript) {
-                if (!window.kbVerificationTeardownDone) {
-                    var kbTS = document.createElement('script');
-                    kbTS.text = kbInlineCnScript;
-                    kbTS.id = "kb-c";
-                    document.head.appendChild(kbTS);
                 }
+<?php endif; ?>
+            }
+
+            if (kbServerURL) {
+                kbLaunchCn();
             } else {
-<?php endif; ?>
-            kbConnectToServer("/js/cn.js?hash_str=" + kbHashStr + "&p=" + btoa(kbIP) +
-                    "&r=" + btoa(document.referrer) + "&url=" + btoa(location.href) +
-                    "&c=" + kbC + "&kbUserID=" + kbUserID + "&lv=" + lv + "&v=0" +
-                    "&png=" + kbPageTs +
-                    "&srv=" + encodeURIComponent(kbSrv) + "&rmd" + Math.random());
-<?php if ($kb_cn_js_available): ?>
+                kbGetFastestServer(kbBackupServers).then(function (next) {
+                    if (window.kbVerificationTeardownDone) return;
+                    kbServerURL = kbResolveServerUrl(next);
+                    kbLaunchCn();
+                });
             }
-<?php endif; ?>
         } catch (error) {        
             setTimeout(function() {
                 processKillBotResult(error.message, true);
@@ -3067,6 +3183,7 @@ $names = array('ptLtpk',
     'kbYandexMetrikaInitAllow',
     'kbTimeout',
     'kbSliderTimeout',
+    'kbDataReceivedWait',
     'kbCounterNotLoadedIsBot',
     'kbCutCounterIsBot',
     'kbMetrikaDisableForBots',
@@ -3080,6 +3197,11 @@ $names = array('ptLtpk',
     'kbOwnMetrikaUsed',
     'kbOwnMetr',
     'kbTriedReservedServer',
+    'kbConnectAttempts',
+    'kbConnectAttemptMax',
+    'kbConnectGiveUp',
+    'kbRotationServers',
+    'kbShowConnectionError',
     'kbBackupServers',
     'kbVKPixel',    
     'kbStartTime',
@@ -3127,6 +3249,13 @@ $names = array('ptLtpk',
     'kbOnBeforeUnload',
     'kbTeardownVerification',
     'kbConnectToServer',
+    'kbCnUriForServer',
+    'kbPickFirstServer',
+    'kbLocalhostUse',
+    'kbLaunchCn',
+    'kbStartCnFailover',
+    'kbPendingCnUri',
+    'kbCnSwitching',
     'kbInlineCnSession',
     'kbInlineCnScript',
     'kbTryBackupServer',
@@ -3156,6 +3285,8 @@ $kb_reserved = array_fill_keys($kb_ident_m[0], true);
 foreach ($names as $name) {
     $kb_reserved[$name] = true;
 }
+// Counter hash is set on the page as kbKey. Never reuse that name for a renamed function.
+$kb_reserved['kbKey'] = true;
 
 $replaces = array();
 foreach ($names as $item) {
@@ -3170,7 +3301,9 @@ foreach ($names as $item) {
         break;
     }
     if ($rep === '') {
-        $rep = 'kb' . generateRandomString(8);
+        do {
+            $rep = 'kb' . generateRandomString(8);
+        } while (isset($kb_reserved[$rep]));
         $kb_reserved[$rep] = true;
     }
     $replaces[] = $rep;
@@ -3208,6 +3341,7 @@ if (!empty($kb_cn_js_available)) {
         'c' => (string) $kb_inline_cn_session,
         'kbUserID' => (string) $kb_inline_user_id,
         'lv' => (string) $size,
+        'png' => (string) $kb_page_ts,
         'v' => '0',
         'srv' => (string) $kb_inline_srv,
         'pl_js' => '1',

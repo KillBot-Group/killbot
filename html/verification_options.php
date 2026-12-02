@@ -1,23 +1,16 @@
 <?php
 // Optional verification-page settings.
-// This file is installed once and is not overwritten on update if it already exists.
-// New keys after an update are listed in verification_options_example.php.
+// Installed once. An update does not replace values already set in this file.
+// kb_install.sh appends variables that this file does not have yet.
 
 // Domains that must decode HTML as windows-1251
 $kb_windows_1251_domains = [
-    'www.imemo.ru',
-    'imemo.ru',
     'reg-rt.ru'
 ];
 
-// Extra KillBot server added to kb_read_servers_from_checked_file.
-// {domain} is replaced with the current site host (HTTP_HOST / install domain).
-// Examples:
-//   '{domain}/'       -> https://example.com
-//   '{domain}/path'   -> https://example.com/path
-//   '/'               -> current origin (path only)
-$kb_extra_server = '{domain}/';
-$kb_extra_server_used = false;
+// true: first request goes to the domain that served verification.html, no ping.
+// false: ping the server list, then use the nearest host.
+$kb_localhost_use = false;
 
 // Last-resort KillBot server. Used only if every other server in the list
 // failed to answer (ping / fetch timeout).
