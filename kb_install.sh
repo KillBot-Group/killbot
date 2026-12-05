@@ -588,7 +588,7 @@ kb_nginx_install_pkg() {
                 best="$debver"
             fi
         fi
-    done < <(apt-cache madison nginx 2>/dev/null | awk '{print $3}')
+    done < <(apt-cache madison nginx 2>/dev/null | awk '$5 ~ /^https:\/\/nginx\.org\/packages\/ubuntu\/?$/ {print $3}')
     if [ -z "$best" ]; then
         echo "ERROR: nginx.org has no nginx package >= ${KB_NGINX_MIN}." >&2
         apt-cache madison nginx >&2 || true
@@ -601,6 +601,26 @@ kb_nginx_install_pkg() {
         install "nginx=${best}"
 }
 
+kb_check_nginx_package_origin() {
+    local installed version
+    installed=$(dpkg-query -W -f='${db:Status-Status} ${Version}' nginx 2>/dev/null || true)
+    if [[ "$installed" == "installed "* ]]; then
+        version="${installed#installed }"
+        if apt-cache madison nginx | awk -v version="$version" '
+            $3 == version && $5 ~ /^https?:\/\/(([a-z0-9-]+\.)*archive\.ubuntu\.com|security\.ubuntu\.com|ports\.ubuntu\.com|nginx\.org)\// { found = 1 }
+            END { exit !found }
+        '; then
+            return 0
+        fi
+    elif ! command -v nginx >/dev/null 2>&1; then
+        return 0
+    fi
+
+    echo "ERROR: Installed nginx (${version:-unmanaged}) is not available from a recognized Ubuntu or nginx.org repository." >&2
+    echo "Update nginx manually using your package provider, then run kb_install.sh again." >&2
+    return 1
+}
+
 kb_install_current_nginx() {
     local ver
     ver="$(kb_nginx_version)"
@@ -610,6 +630,7 @@ kb_install_current_nginx() {
         return 0
     fi
 
+    kb_check_nginx_package_origin || return 1
     echo "nginx ${ver:-not installed} is below ${KB_NGINX_MIN}. Installing official stable from nginx.org..."
     kb_enable_nginx_official_repo
     kb_nginx_install_pkg
@@ -978,7 +999,7 @@ add_if_missing "client_max_body_size" "client_max_body_size 256M;"
 add_if_missing "charset" "charset off;"
 add_if_missing "proxy_buffer_size" "proxy_buffer_size 128k;"
 add_if_missing "proxy_buffers" "proxy_buffers 8 256k;"
-#add_if_missing "proxy_busy_buffers_size" "proxy_busy_buffers_size 64k;"
+# Let nginx derive proxy_busy_buffers_size from the effective buffers in each scope.
 
 add_if_missing "map_hash_bucket_size" "map_hash_bucket_size 64;"
 add_if_missing "map_hash_max_size" "map_hash_max_size 4096;"
@@ -1112,7 +1133,7 @@ kb_write_block_hidden_files_snippet
 add_if_missing 'limit_req zone=per_host' 'limit_req zone=per_host burst=150 nodelay;'
 add_if_missing 'limit_req_zone "\$host"' 'limit_req_zone "\$host" zone=per_host:40m rate=500r/s;'
 
-add_if_missing 'limit_req zone=per_url' 'limit_req zone=per_url burst=50 nodelay;'
+add_if_missing 'limit_req zone=per_url' 'limit_req zone=per_url burst=150 nodelay;'
 add_if_missing 'limit_req_zone "\$host\$uri"' 'limit_req_zone "\$host\$uri" zone=per_url:10m rate=200r/m;'
 
 
@@ -2925,7 +2946,6 @@ local function path_allowed(path)
     return false
 end
 
-local allowed_ips_cache = nil
 
 local function ipv4_to_number(ip)
     local a, b, c, d = ip:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
@@ -2965,41 +2985,25 @@ local function ip_in_cidr(ip, cidr)
     return math.floor(ip_num / block_size) == math.floor(net_num / block_size)
 end
 
-local function load_allowed_prefixes(filename)
-    local prefixes = {}
-    local file = io.open(filename, "r")
-    if not file then
-        return prefixes
-    end
-
-    for line in file:lines() do
-        line = line:gsub("^%s+", ""):gsub("%s+$", "")
-        if line ~= "" and not line:match("^#") then
-            prefixes[#prefixes + 1] = line
-        end
-    end
-
-    file:close()
-    return prefixes
-end
-
-local function is_ip_in_allowed_url(ip, host)
+local function is_ip_in_allowed_url(ip)
     if not ip or ip == "" then
         return false
     end
 
-    local allowed_file = "/opt/killbot/settings/kb_domain/official_allowed_ips_genetated.txt"
-
-    if not allowed_ips_cache then
-        allowed_ips_cache = load_allowed_prefixes(allowed_file)
+    local file = io.open("/opt/killbot/settings/kb_domain/official_allowed_ips_genetated.txt", "r")
+    if not file then
+        return false
     end
 
-    for i = 1, #allowed_ips_cache do
-        if ip_in_cidr(ip, allowed_ips_cache[i]) then
+    for line in file:lines() do
+        local prefix = line:match("^%s*(.-)%s*$")
+        if ip_in_cidr(ip, prefix) then
+            file:close()
             return true
         end
     end
 
+    file:close()
     return false
 end
 
@@ -3172,7 +3176,7 @@ function handle(r)
         return apache2.DONE
     end
 
-    if is_ip_in_allowed_url(remote_addr, http_host) then
+    if is_ip_in_allowed_url(remote_addr) then
         log_passed(r, "ip_official_whitelist")
         return apache2.DECLINED
     end
@@ -7737,7 +7741,8 @@ if (\$type == "access_log") {
         echo "no log";
         exit;
     }
-    \$cmd = sprintf('tail -n 1000 %s 2>/dev/null', escapeshellarg(\$log_file));
+    \$line_limit = (\$log_kind === "") ? 1000 : 5000;
+    \$cmd = sprintf('tail -n %d %s 2>/dev/null', \$line_limit, escapeshellarg(\$log_file));
     \$out = shell_exec(\$cmd);
     echo (\$out === null || \$out === false) ? '' : \$out;
     exit;
@@ -7909,7 +7914,13 @@ if (\$type == "check_host") {
     exit;
 }
 
-if (\$type == "log_download" || \$type == "log_download_error"){
+\$log_download_kinds = [
+    "log_download" => "access",
+    "log_download_error" => "error",
+    "log_download_verified" => "verified.access",
+    "log_download_passed" => "passed.access",
+];
+if (isset(\$log_download_kinds[\$type])) {
 
     if (!\$domain_no_www) {
         die("no domain arg");
@@ -7918,7 +7929,7 @@ if (\$type == "log_download" || \$type == "log_download_error"){
         die("Invalid domain");
     }
 
-    \$kind = (\$type == "log_download_error") ? "error" : "access";
+    \$kind = \$log_download_kinds[\$type];
     \$log_file = '/var/log/apache2/' . \$domain_no_www . '.' . \$kind . '.log';
 
     \$size_cmd = sprintf(
