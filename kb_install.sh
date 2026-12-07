@@ -3007,6 +3007,50 @@ local function is_ip_in_allowed_url(ip)
     return false
 end
 
+local function is_ip_in_subnet_monitor_whitelist(ip)
+    local ip_num = ipv4_to_number(ip)
+    if not ip_num then
+        return false
+    end
+
+    local config = io.open("/opt/killbot/f2b/subnet-monitor.conf", "r")
+    if not config then
+        return false
+    end
+
+    local enabled = false
+    for line in config:lines() do
+        local setting = line:match("^%s*ALLOW_SITE_BYPASS%s*=%s*([^#]*)")
+        if setting then
+            enabled = setting:match("^1%s*$") ~= nil
+        end
+    end
+    config:close()
+    if not enabled then
+        return false
+    end
+
+    local whitelist = io.open("/opt/killbot/f2b/subnet-monitor-whitelist.conf", "r")
+    if not whitelist then
+        return false
+    end
+
+    for line in whitelist:lines() do
+        local entry = line:match("^%s*([^#]-)%s*#") or line:match("^%s*(.-)%s*$")
+        local first, last = entry:match("^([%d%.]+)%-([%d%.]+)$")
+        local first_ip = first and ipv4_to_number(first)
+        local last_ip = last and ipv4_to_number(last)
+        if ipv4_to_number(entry) == ip_num or ip_in_cidr(ip, entry) or
+            (first_ip and last_ip and first_ip <= ip_num and ip_num <= last_ip) then
+            whitelist:close()
+            return true
+        end
+    end
+
+    whitelist:close()
+    return false
+end
+
 local function log_escape(value)
     value = tostring(value or "")
     value = value:gsub("[\r\n]", " ")
@@ -3178,6 +3222,11 @@ function handle(r)
 
     if is_ip_in_allowed_url(remote_addr) then
         log_passed(r, "ip_official_whitelist")
+        return apache2.DECLINED
+    end
+
+    if is_ip_in_subnet_monitor_whitelist(remote_addr) then
+        log_passed(r, "ip_subnet_monitor_whitelist")
         return apache2.DECLINED
     end
 
@@ -6613,42 +6662,30 @@ fi
 
 NGINX_ROTATE_CONF="/etc/logrotate.d/nginx"
 
-if [ ! -f "$NGINX_ROTATE_CONF" ]; then
-    echo "Creating new Nginx log rotation configuration"
-    cat <<EOF | sudo tee "$NGINX_ROTATE_CONF"
-/var/log/nginx/*.log /var/log/apache2/access-nginx.log {
+sudo tee "$NGINX_ROTATE_CONF" >/dev/null <<'KB_NGINX_LOGROTATE' || exit 1
+/var/log/nginx/*.log {
     daily
-    size 100M
+    maxsize 1G
     missingok
     rotate 3
+    nodateext
     compress
     delaycompress
     notifempty
-    create 640 www-data adm
+    create 0640 www-data adm
     sharedscripts
+    prerotate
+        if [ -d /etc/logrotate.d/httpd-prerotate ]; then
+            run-parts /etc/logrotate.d/httpd-prerotate
+        fi
+    endscript
     postrotate
-        [ -s /run/nginx.pid ] && kill -USR1 \`cat /run/nginx.pid\`
+        if systemctl is-active --quiet nginx.service; then
+            systemctl kill --kill-who=main --signal=USR1 nginx.service
+        fi
     endscript
 }
-EOF
-else
-    echo "Updating existing Nginx log rotation configuration"
-
-    # Update rotate parameter
-    if grep -q "^[[:space:]]*rotate[[:space:]]" "$NGINX_ROTATE_CONF"; then
-        sudo sed -i 's/^\([[:space:]]*rotate[[:space:]]*\)[0-9]\+/\13/' "$NGINX_ROTATE_CONF"
-    else
-        sudo sed -i '/daily/a \    rotate 3' "$NGINX_ROTATE_CONF"
-    fi
-
-    # Update size parameter
-    if grep -q "^[[:space:]]*size[[:space:]]" "$NGINX_ROTATE_CONF"; then
-        sudo sed -i 's/^\([[:space:]]*size[[:space:]]*\)[0-9]\+[kKmMgG]\?/\120M/' "$NGINX_ROTATE_CONF"
-    else
-        sudo sed -i '/daily/a \    size 100M' "$NGINX_ROTATE_CONF"
-    fi
-fi
-
+KB_NGINX_LOGROTATE
 
 # Display the final configuration
 echo "Current log rotation configuration:"
@@ -7665,7 +7702,7 @@ if (!\$type) {
 }
 
 if (\$type=="v"){
-    echo "4.03";
+    echo "4.04";
     exit;
 }
 
@@ -8209,7 +8246,7 @@ echo "# Clean unuser certs for KillBot
 #* * * * * root /opt/killbot/f2b/check_apache_and_block.sh>/var/log/killbot/check_apache_and_block.log
 # scanner-404.sh is not scheduled: 404 counts also match a search bot re-crawling removed pages
 # scanner-probe is paused while investigating server latency.
-#*/5 * * * * root /opt/killbot/f2b/scanner-probe.sh run >> /var/log/killbot/scanner-probe-cron-run.log
+*/5 * * * * root /opt/killbot/f2b/scanner-probe.sh run >> /var/log/killbot/scanner-probe-cron-run.log
 0 0 * * * root /opt/killbot/official_allowed_ips.sh >> /var/log/killbot/official_allowed_ips.log 2>&1
 */5 * * * * www-data /usr/bin/find /run/killbot/rdns -maxdepth 1 -type f -mmin +10 -delete
 0 2 * * 0 root rm -rf /var/log/killbot/*
@@ -8224,7 +8261,8 @@ sudo tee /etc/cron.d/killbot-common >/dev/null <<'KB_COMMON_CRON'
 30 */2 * * * root /opt/killbot/f2b/subnet-monitor.sh clear >> /var/log/killbot/subnet-monitor-cron-clear.log
 3 */3 * * * root /opt/killbot/f2b/unblock_all_countries.sh >> /var/log/killbot/unblock_all_countries.log
 */20 * * * * root /usr/sbin/logrotate -s /var/lib/logrotate-apache-20min.status /etc/logrotate.d/apache2
-*/20 * * * * root /usr/sbin/logrotate -s /var/lib/logrotate-nginx-20min.status /etc/logrotate.d/nginx
+# Share state with the system logrotate service to serialize rotations.
+* * * * * root /usr/sbin/logrotate /etc/logrotate.d/nginx
 KB_COMMON_CRON
 
 # flush iptables if any subnets were blocked
