@@ -1844,7 +1844,7 @@ listen.owner = www-data
 listen.group = www-data
 listen.mode = 0660
 pm = ondemand
-pm.max_children = 4
+pm.max_children = 20
 pm.process_idle_timeout = 10s
 clear_env = no
 env[PATH] = /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -5348,9 +5348,10 @@ kb_install_valid_cdn() {
 
 kb_install_valid_path_item() {
     local p="\$1"
+    local max_length="\${2:-256}"
     local path q
     [ -z "\$p" ] && return 1
-    [ "\${#p}" -gt 256 ] && return 1
+    [ "\${#p}" -gt "\$max_length" ] && return 1
     case "\$p" in
         //*|*/../*|*/..|../*|..) return 1 ;;
     esac
@@ -5373,9 +5374,11 @@ kb_install_valid_path_item() {
 kb_install_valid_csv() {
     local list="\$1"
     local kind="\$2"
+    local max_list_length="\${3:-8192}"
+    local max_path_length="\${4:-256}"
     local item
     [ -z "\$list" ] && return 0
-    [ "\${#list}" -gt 8192 ] && return 1
+    [ "\${#list}" -gt "\$max_list_length" ] && return 1
     case "\$list" in
         ,*|*,|*,,*) return 1 ;;
     esac
@@ -5392,7 +5395,7 @@ kb_install_valid_csv() {
                 [[ "\$item" =~ ^[A-Za-z0-9._-]+\$ ]] || return 1
                 ;;
             path)
-                kb_install_valid_path_item "\$item" || return 1
+                kb_install_valid_path_item "\$item" "\$max_path_length" || return 1
                 ;;
             *)
                 return 1
@@ -5559,7 +5562,8 @@ if ! kb_install_valid_csv "\$wlua" ua; then
     echo "Invalid -wlua value." >&2
     exit 1
 fi
-if ! kb_install_valid_csv "\$wlpath" path; then
+# Match the byte limits in the website's exclusion-path form.
+if ! LC_ALL=C kb_install_valid_csv "\$wlpath" path 65536 512; then
     echo "Invalid -wlpath value." >&2
     exit 1
 fi
@@ -5592,11 +5596,11 @@ chmod 775 "/opt/killbot/settings/\${domain_without_www}"
 FILE1="/etc/apache2/sites-enabled/\$domain_without_www-killbot.conf"
 FILE2="/etc/apache2/sites-enabled/\$domain_without_www.conf"
 FILE3="/etc/nginx/sites-enabled/\$domain_without_www.conf"
+APPLIED_CONFIG_DIR="/run/killbot/applied-config"
+install -d -o root -g root -m 0755 "\$APPLIED_CONFIG_DIR" || exit 1
 
 get_apache_hash() {
-    H1=\$(md5sum "\$FILE1" 2>/dev/null | awk '{print \$1}' || echo "\$FILE1")
-    H2=\$(md5sum "\$FILE2" 2>/dev/null | awk '{print \$1}' || echo "\$FILE2")
-    echo "\${H1}\${H2}" | md5sum | awk '{print \$1}'
+    { md5sum "\$FILE1" "\$FILE2" 2>/dev/null || true; } | md5sum | awk '{print \$1}'
 }
 
 get_nginx_hash() {
@@ -5771,9 +5775,25 @@ resolved_ips=\$(dig @"\$DNSServer" +short "\$domain" A)
 
 #echo "Public server IP: \$SERVER_IP"
 
-certPath="/etc/letsencrypt/live/\$domain_without_www/fullchain.pem"
+local_cert_dir="/etc/letsencrypt/live/\$domain_without_www"
+custom_cert_dir="/opt/killbot/ssl/\$domain_without_www"
+custom_cert_enabled="1"
+if [[ -f "\$custom_cert_dir/enabled" ]]; then
+    custom_cert_enabled=\$(cat "\$custom_cert_dir/enabled" 2>/dev/null || echo "1")
+fi
 
-if [[ "\$le" -ne 0 && ! -f "/opt/killbot/ssl/\$domain_without_www/fullchain.pem" ]]; then
+use_custom_cert=0
+if [[ "\$custom_cert_enabled" != "0" && -s "\$custom_cert_dir/fullchain.pem" && -s "\$custom_cert_dir/privkey.pem" ]]; then
+    use_custom_cert=1
+fi
+
+need_le_cert=0
+if [[ "\$le" -ne 0 && "\$use_custom_cert" -eq 0 ]] && \
+   [[ ! -s "\$local_cert_dir/fullchain.pem" || ! -s "\$local_cert_dir/privkey.pem" ]]; then
+    need_le_cert=1
+fi
+
+if [[ "\$need_le_cert" -eq 1 ]]; then
     # Check that SERVER_IP is present in at least one IP list
     if ! echo "\$resolved_ips" | grep -Fxq "\$SERVER_IP" && \
        ! echo "\$ip_without_www_list" | grep -Fxq "\$SERVER_IP" && \
@@ -5822,7 +5842,7 @@ fi
 SSLCertificateFile="/etc/letsencrypt/live/\$domain_without_www/fullchain.pem"
 SSLCertificateKeyFile="/etc/letsencrypt/live/\$domain_without_www/privkey.pem"
 
-if [[ ! -f "\$certPath" && "\$le" -ne 0 && ! -f "/opt/killbot/ssl/\$domain_without_www/fullchain.pem" ]]; then
+if [[ "\$need_le_cert" -eq 1 ]]; then
 
    echo "Obtaining letsencrypt certificate...."
 
@@ -5979,20 +5999,14 @@ if [[ "\$le" -eq 0 ]]; then
     SSLCertificateKeyFile="/etc/apache2/ssl/\$domain_without_www-selfsigned.key"
 fi
 
-# Check is sert is on: (enabled != 0)
-enabled_file="/opt/killbot/ssl/\$domain_without_www/enabled"
-enabled_value="1"
-if [[ -f "\$enabled_file" ]]; then
-    enabled_value=\$(cat "\$enabled_file" 2>/dev/null || echo "1")
-fi
-if [[ "\$enabled_value" != "0" ]]; then
-    if [[ -f "/opt/killbot/ssl/\$domain_without_www/privkey.pem" ]]; then
-      SSLCertificateFile="/opt/killbot/ssl/\$domain_without_www/fullchain.pem"
-      SSLCertificateKeyFile="/opt/killbot/ssl/\$domain_without_www/privkey.pem"
-      echo "Custom SSL certificate is used!"
-
-        # Delete the Let's Encrypt certificate without a prompt
-        certbot delete --cert-name "\$domain_without_www" --non-interactive
+if [[ "\$use_custom_cert" -eq 1 ]]; then
+    SSLCertificateFile="\$custom_cert_dir/fullchain.pem"
+    SSLCertificateKeyFile="\$custom_cert_dir/privkey.pem"
+    echo "Custom SSL certificate is used!"
+    if [[ -f "\$local_cert_dir/fullchain.pem" || -f "\$local_cert_dir/privkey.pem" ]]; then
+        if ! certbot delete --cert-name "\$domain_without_www" --non-interactive >/dev/null 2>&1; then
+            echo "Warning: Could not remove the old Let's Encrypt certificate for \$domain_without_www. Cleanup will be retried on the next save."
+        fi
     fi
 fi
 
@@ -6252,25 +6266,38 @@ fi
 NEW_APACHE_HASH=\$(get_apache_hash)
 NEW_NGINX_HASH=\$(get_nginx_hash)
 
-if [ "\$CURRENT_APACHE_HASH" != "\$NEW_APACHE_HASH" ]; then
-    echo "Reloading apache..."
-    if systemctl is-active --quiet apache2; then
-        kb_systemctl_retry reload apache2 || exit 1
-    else
-        kb_systemctl_retry start apache2 || exit 1
+# A previous run may have written the files and failed before reloading.
+# Record a hash only after systemd has accepted start or reload.
+kb_apply_service_config() {
+    local service="\$1" previous_hash="\$2" new_hash="\$3"
+    local state_file="\$APPLIED_CONFIG_DIR/\$domain_without_www.\$service"
+    local applied_hash="" action staged_state
+    if [ -f "\$state_file" ]; then
+        IFS= read -r applied_hash < "\$state_file" || return 1
     fi
-    echo "\$(date '+%F %T') install.sh reloaded apache: \$CURRENT_APACHE_HASH != \$NEW_APACHE_HASH" >> /var/log/killbot/install_debug.log || true
-fi
 
-if [ "\$CURRENT_NGINX_HASH" != "\$NEW_NGINX_HASH" ]; then
-    echo "Reloading nginx..."
-    if systemctl is-active --quiet nginx; then
-        kb_systemctl_retry reload nginx || exit 1
+    if systemctl is-active --quiet "\$service"; then
+        if [ "\$previous_hash" = "\$new_hash" ] && [ "\$applied_hash" = "\$new_hash" ]; then
+            return 0
+        fi
+        action=reload
     else
-        kb_systemctl_retry start nginx || exit 1
+        action=start
     fi
-    echo "\$(date '+%F %T') install.sh reloaded nginx: \$CURRENT_NGINX_HASH != \$NEW_NGINX_HASH" >> /var/log/killbot/install_debug.log || true
-fi
+
+    kb_systemctl_retry "\$action" "\$service" || return 1
+    staged_state=\$(mktemp "\${state_file}.XXXXXXXX") || return 1
+    if ! printf '%s
+' "\$new_hash" > "\$staged_state" ||
+        ! mv -fT -- "\$staged_state" "\$state_file"; then
+        rm -f -- "\$staged_state"
+        return 1
+    fi
+    echo "\$(date '+%F %T') install.sh applied \$service (\$action) domain=\$domain_without_www hash=\$new_hash" >> /var/log/killbot/install_debug.log || true
+}
+
+kb_apply_service_config apache2 "\$CURRENT_APACHE_HASH" "\$NEW_APACHE_HASH" || exit 1
+kb_apply_service_config nginx "\$CURRENT_NGINX_HASH" "\$NEW_NGINX_HASH" || exit 1
 
 if [ "\$backend_ip" != "localhost" ]; then
     POSTROUTING_FILE="/opt/killbot/postrouting.txt"
@@ -7702,7 +7729,7 @@ if (!\$type) {
 }
 
 if (\$type=="v"){
-    echo "4.04";
+    echo "4.05";
     exit;
 }
 
@@ -8000,23 +8027,9 @@ if (isset(\$log_download_kinds[\$type])) {
     exit;
 }
 
-\$command = "";
+\$output = array();
 if (\$type == "install") {
     \$command = "sudo /opt/killbot/install.sh";
-}
-if (\$type == "ensite") \$command = "sudo /etc/init.d/kb ensite " . escapeshellarg((string) \$domain);
-if (\$type == "ensitep") \$command = "sudo /etc/init.d/kb ensite " . escapeshellarg((string) \$domain) . " p";
-if (\$type == "dissite") \$command = "sudo /etc/init.d/kb dissite " . escapeshellarg((string) \$domain);
-if (\$type == "a2dissite") \$command = "sudo /etc/init.d/kb a2dissite " . escapeshellarg((string) \$domain);
-if (\$type == "cert_del") \$command = "sudo /etc/init.d/kb cert_del " . escapeshellarg((string) \$domain);
-if (\$type == "remove") \$command = "sudo /etc/init.d/kb remove " . escapeshellarg((string) \$domain);
-
-if (!\$command) {
-    echo "no command"; 
-    exit;
-}
-
-if (\$type == "install"){
     if (\$domain) \$command .= " -d " . escapeshellarg(\$domain);
     if (\$cdn_domain) \$command .= " -cdn " . escapeshellarg(\$cdn_domain);
     if (\$cdn_paths) \$command .= " -cdnp " . escapeshellarg(\$cdn_paths);
@@ -8034,122 +8047,129 @@ if (\$type == "install"){
     if (\$https)      \$command .= " -https " . escapeshellarg(\$https);
     \$command .= " -le " . escapeshellarg((string) \$le);
     \$command .= " -www " . escapeshellarg((string) \$www);
-}
 
-\$command .= " 2>&1";
-
-\$output = array();
-exec(\$command,\$output,\$return_var);
-
-if (\$type == "install") {
-
-// install.sh has already given these directories to www-data.
-\$settings_dir = "/opt/killbot/settings/{\$domain_no_www}";
-if (!is_dir(\$settings_dir)) {
-    mkdir(\$settings_dir, 0755, true);
-}
-
-\$urls_ip_file = \$settings_dir . "/official_allowed_ip_urls.txt";
-
-// Handle saving official_bots_urls
-if (\$domain && !empty(\$official_bots_urls)) {
-    
-    // Split URLs by comma and save each on its own line
-    \$urls = array_map('trim', explode(',', \$official_bots_urls));
-    
-    // Filter empty lines
-    \$urls = array_filter(\$urls, function(\$url) {
-        return !empty(\$url);
-    });
-    
-    // Save to the file (overwrite)
-    \$content = implode("\n", \$urls);
-    if (file_put_contents(\$urls_ip_file, \$content) !== false) {
-        echo "OK: URLs saved to " . \$urls_ip_file . "\n";
-        echo "Saved " . count(\$urls) . " URLs:\n";
-       // print_r(\$urls);
-
-        // Run in the background — PHP does not wait
-        \$log_file = '/var/log/killbot/official_allowed_ips_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', \$domain_no_www) . '.log';
-        \$cmd = sprintf(
-            'nohup /opt/killbot/official_allowed_ips.sh %s >> %s 2>&1 </dev/null &',
-            escapeshellarg(\$domain_no_www),
-            escapeshellarg(\$log_file)
-        );
-        exec(\$cmd);
-        echo "OK: parsing started in background (log: {\$log_file})\n";
-
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$urls_ip_file . "\n";
+    \$settings_dir = "/opt/killbot/settings/{\$domain_no_www}";
+    if (!is_dir(\$settings_dir)) {
+        mkdir(\$settings_dir, 0755, true);
     }
-}
 
-if (empty(\$official_bots_urls)){
-    if (file_exists(\$urls_ip_file)) {
-        if (unlink(\$urls_ip_file)) {
-            echo "File deleted successfully: \$urls_ip_file";
+    \$urls_ip_file = \$settings_dir . "/official_allowed_ip_urls.txt";
+
+    // Handle saving official_bots_urls
+    if (\$domain && !empty(\$official_bots_urls)) {
+
+        // Split URLs by comma and save each on its own line
+        \$urls = array_map('trim', explode(',', \$official_bots_urls));
+
+        // Filter empty lines
+        \$urls = array_filter(\$urls, function(\$url) {
+            return !empty(\$url);
+        });
+
+        // Save to the file (overwrite)
+        \$content = implode("\n", \$urls);
+        if (file_put_contents(\$urls_ip_file, \$content) !== false) {
+            echo "OK: URLs saved to " . \$urls_ip_file . "\n";
+            echo "Saved " . count(\$urls) . " URLs:\n";
+           // print_r(\$urls);
+
+            // Run in the background — PHP does not wait
+            \$log_file = '/var/log/killbot/official_allowed_ips_' . preg_replace('/[^a-zA-Z0-9._-]/', '_', \$domain_no_www) . '.log';
+            \$cmd = sprintf(
+                'nohup /opt/killbot/official_allowed_ips.sh %s >> %s 2>&1 </dev/null &',
+                escapeshellarg(\$domain_no_www),
+                escapeshellarg(\$log_file)
+            );
+            exec(\$cmd);
+            echo "OK: parsing started in background (log: {\$log_file})\n";
+
         } else {
-            echo "Failed to delete file: \$urls_ip_file";
+            echo "ERROR: Failed to save URLs to " . \$urls_ip_file . "\n";
         }
     }
-}
 
-// Path to the file that lists forbidden URL paths (if a regulator requires blocking them)
-\$disallowed_paths_file = \$settings_dir . "/disallowed_paths.txt";
-
-if (\$domain && !empty(\$disallowed_paths)) {
-    
-    // Split paths by comma and save each on its own line
-    \$paths = array_map('trim', explode(',', \$disallowed_paths));
-    
-    // Filter empty lines
-    \$paths = array_filter(\$paths, function(\$path) {
-        return !empty(\$path);
-    });
-    
-    // Save to the file (overwrite)
-    \$content = implode("\n", \$paths);
-    if (file_put_contents(\$disallowed_paths_file, \$content) !== false) {
-        echo "OK: URLs saved to " . \$disallowed_paths_file . "\n";
-        echo "Saved " . count(\$paths) . " paths:\n";
-       // print_r(\$paths);       
-
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$disallowed_paths_file . "\n";
-    }
-}
-
-if (empty(\$disallowed_paths)){
-    if (file_exists(\$disallowed_paths_file)) {
-        if (unlink(\$disallowed_paths_file)) {
-            echo "File deleted successfully: \$disallowed_paths_file";
-        } else {
-            echo "Failed to delete file: \$disallowed_paths_filee";
+    if (empty(\$official_bots_urls)){
+        if (file_exists(\$urls_ip_file)) {
+            if (unlink(\$urls_ip_file)) {
+                echo "File deleted successfully: \$urls_ip_file";
+            } else {
+                echo "Failed to delete file: \$urls_ip_file";
+            }
         }
     }
-}
 
-\$dns_bots_allowed_file = \$settings_dir . "/dns_bots_allowed.txt";
+    // Path to the file that lists forbidden URL paths (if a regulator requires blocking them)
+    \$disallowed_paths_file = \$settings_dir . "/disallowed_paths.txt";
 
-if (\$domain && !empty(\$dns_bots_allowed)) {
-    
-    if (file_put_contents(\$dns_bots_allowed_file, \$dns_bots_allowed) !== false) {
-        echo "OK: URLs saved to " . \$dns_bots_allowed_file . "\n";
-    } else {
-        echo "ERROR: Failed to save URLs to " . \$dns_bots_allowed_file . "\n";
-    }
-}
+    if (\$domain && !empty(\$disallowed_paths)) {
 
-if (empty(\$dns_bots_allowed)){
-    if (file_exists(\$dns_bots_allowed_file)) {
-        if (unlink(\$dns_bots_allowed_file)) {
-            echo "File deleted successfully: \$dns_bots_allowed_file";
+        // Split paths by comma and save each on its own line
+        \$paths = array_map('trim', explode(',', \$disallowed_paths));
+
+        // Filter empty lines
+        \$paths = array_filter(\$paths, function(\$path) {
+            return !empty(\$path);
+        });
+
+        // Save to the file (overwrite)
+        \$content = implode("\n", \$paths);
+        if (file_put_contents(\$disallowed_paths_file, \$content) !== false) {
+            echo "OK: URLs saved to " . \$disallowed_paths_file . "\n";
+            echo "Saved " . count(\$paths) . " paths:\n";
+           // print_r(\$paths);
+
         } else {
-            echo "Failed to delete file: \$dns_bots_allowed_filee";
+            echo "ERROR: Failed to save URLs to " . \$disallowed_paths_file . "\n";
         }
     }
-}
 
+    if (empty(\$disallowed_paths)){
+        if (file_exists(\$disallowed_paths_file)) {
+            if (unlink(\$disallowed_paths_file)) {
+                echo "File deleted successfully: \$disallowed_paths_file";
+            } else {
+                echo "Failed to delete file: \$disallowed_paths_filee";
+            }
+        }
+    }
+
+    \$dns_bots_allowed_file = \$settings_dir . "/dns_bots_allowed.txt";
+
+    if (\$domain && !empty(\$dns_bots_allowed)) {
+
+        if (file_put_contents(\$dns_bots_allowed_file, \$dns_bots_allowed) !== false) {
+            echo "OK: URLs saved to " . \$dns_bots_allowed_file . "\n";
+        } else {
+            echo "ERROR: Failed to save URLs to " . \$dns_bots_allowed_file . "\n";
+        }
+    }
+
+    if (empty(\$dns_bots_allowed)){
+        if (file_exists(\$dns_bots_allowed_file)) {
+            if (unlink(\$dns_bots_allowed_file)) {
+                echo "File deleted successfully: \$dns_bots_allowed_file";
+            } else {
+                echo "Failed to delete file: \$dns_bots_allowed_filee";
+            }
+        }
+    }
+
+    exec(\$command . " 2>&1", \$output, \$return_var);
+} else {
+    \$command = "";
+    if (\$type == "ensite") \$command = "sudo /etc/init.d/kb ensite " . escapeshellarg((string) \$domain);
+    if (\$type == "ensitep") \$command = "sudo /etc/init.d/kb ensite " . escapeshellarg((string) \$domain) . " p";
+    if (\$type == "dissite") \$command = "sudo /etc/init.d/kb dissite " . escapeshellarg((string) \$domain);
+    if (\$type == "a2dissite") \$command = "sudo /etc/init.d/kb a2dissite " . escapeshellarg((string) \$domain);
+    if (\$type == "cert_del") \$command = "sudo /etc/init.d/kb cert_del " . escapeshellarg((string) \$domain);
+    if (\$type == "remove") \$command = "sudo /etc/init.d/kb remove " . escapeshellarg((string) \$domain);
+
+    if (!\$command) {
+        echo "no command";
+        exit;
+    }
+
+    exec(\$command . " 2>&1", \$output, \$return_var);
 }
 
 print_r(\$output);
