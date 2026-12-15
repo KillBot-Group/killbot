@@ -154,7 +154,7 @@ kb_php_upstream_from_deb() {
 }
 
 kb_php_candidate_version() {
-    apt-cache policy "libapache2-mod-php${1}" 2>/dev/null | awk '/Candidate:/ {print $2; exit}'
+    LC_ALL=C apt-cache policy "libapache2-mod-php${1}" 2>/dev/null | awk '$1 == "Candidate:" {print $2; exit}'
 }
 
 # Ondrej publishes jammy/noble only. Interim Ubuntu (plucky, questing, …)
@@ -3173,6 +3173,11 @@ local function log_passed(r, reason)
 end
 
 function handle(r)
+    local disabled = io.open("/opt/killbot/lua/kb_domain.disabled", "r")
+    if disabled then
+        disabled:close()
+        return apache2.DECLINED
+    end
     -- kb_waf_first
     do
         local waf_chunk = loadfile("/opt/killbot/lua/kb_domain-waf.lua")
@@ -3646,7 +3651,7 @@ else
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;'
 fi
 
-nginXConfigFile="/etc/nginx/sites-available/\$domain.conf"
+nginXConfigFile="\${KB_NGINX_OUTPUT:-/etc/nginx/sites-available/\$domain.conf}"
 
 nginXconfigContent="server {
     listen 80;
@@ -3774,7 +3779,7 @@ nginXconfigContent+="proxy_http_version 1.1;
 }"
 
 #create or rewrite
-echo -e "\$nginXconfigContent" | sudo tee "\$nginXConfigFile" > /dev/null
+echo -e "\$nginXconfigContent" | sudo tee "\$nginXConfigFile" > /dev/null || exit 1
 
 configFile="/etc/apache2/sites-available/\$domain-killbot.conf"
 
@@ -3883,6 +3888,7 @@ configContent="<VirtualHost 127.0.0.1:8443>
     RewriteCond %{HTTP_COOKIE} (^|;\s*)kbSession=([^;]+) [NC]
     RewriteRule ^ - [E=KBSESSION:%2]
 
+    RewriteCond /opt/killbot/lua/\$domain.disabled !-f
     RewriteCond %{ENV:KBCHECK} ^Expired\$
     RewriteRule ^(.*)\$ /opt/killbot/html/Expired.html [L]
 
@@ -4494,6 +4500,31 @@ check_apache_config() {
     fi
 }
 
+# Site commands only enable, disable or remove nginx vhost entries.
+nginx_enabled_sites_hash() (
+    set -o pipefail
+    find /etc/nginx/sites-enabled -maxdepth 1 -mindepth 1 -printf '%f\t%y\t%l\n' |
+        LC_ALL=C sort | sha256sum
+)
+
+kb_reload_site_service() {
+    local service_name="\$1"
+    if service "\$service_name" reload; then
+        printf -v "\${service_name}_reload" '%s' reloaded
+    else
+        printf -v "\${service_name}_reload" '%s' failed
+        return 1
+    fi
+}
+
+reload_nginx_if_sites_changed() {
+    local after
+    after=\$(nginx_enabled_sites_hash) || return 1
+    if [ "\$1" != "\$after" ]; then
+        nginx -t && kb_reload_site_service nginx
+    fi
+}
+
 # Function to delete killbot certificate
 cert_del() {
     local domain=\$1
@@ -4510,7 +4541,13 @@ cert_del() {
 
     check_apache_config
 
-    "\$KILLBOT_CERT_DELETE_SCRIPT" "\$domain" || exit 1
+    "\$KILLBOT_CERT_DELETE_SCRIPT" "\$domain" do_not_reload || exit 1
+    if apache2ctl configtest; then
+        kb_reload_site_service apache2 || true
+    fi
+    if command -v nginx >/dev/null 2>&1; then
+        kb_reload_site_service nginx || return 1
+    fi
     echo "Certificate deleted for domain \$domain."
 }
 
@@ -4638,23 +4675,42 @@ disable_domain_sites() {
 # kb a2dissite {domain.ru}
 a2dissite_domain() {
     local domain=\$1
+    local nginx_before
+    nginx_before=\$(nginx_enabled_sites_hash) || return 1
     local standard_conf="\$domain.conf"
     local killbot_conf="\$domain-killbot.conf"
 
     # check syntax first
-    check_apache_config
+    apache2ctl configtest || return 1
 
     disable_domain_sites "\$domain"
 
     # Reload Apache
-    service apache2 reload
-    service nginx reload
+    kb_reload_site_service apache2 || return 1
+    reload_nginx_if_sites_changed "\$nginx_before" || return 1
     echo "Apache and nginx disabled for domain \$domain (both \$standard_conf and \$killbot_conf). Apache reloaded."
+}
+
+# Older installations still need to switch vhosts until the site is regenerated.
+kb_can_toggle_lua() {
+    local domain="\$1"
+    [[ -f "\$APACHE_CONF_DIR/\$domain-killbot.conf" &&
+       ! -e "/etc/apache2/sites-enabled/\$domain.conf" &&
+       ! -L "/etc/apache2/sites-enabled/\$domain.conf" ]] &&
+        grep -Fq "RewriteCond /opt/killbot/lua/\$domain.disabled !-f" "\$APACHE_CONF_DIR/\$domain-killbot.conf" &&
+        grep -Fq "io.open(\"/opt/killbot/lua/\$domain.disabled\"" "/opt/killbot/lua/\$domain.lua"
 }
 
 # Function to enable killbot screen configuration
 ensite() {
     local domain=\$1
+    if [[ -f "/etc/apache2/sites-enabled/\$domain-killbot.conf" ]] && kb_can_toggle_lua "\$domain"; then
+        rm -f -- "/opt/killbot/lua/\$domain.disabled" || return 1
+        echo "KillBot screen enabled for \$domain."
+        return 0
+    fi
+    local nginx_before
+    nginx_before=\$(nginx_enabled_sites_hash) || return 1
     local opt=\$2
     local killbot_conf="\$domain-killbot.conf"
     local standard_conf="\$domain.conf"    
@@ -4669,6 +4725,7 @@ ensite() {
 
     # Enable the killbot verification page configuration
     a2ensite "\$killbot_conf" > /dev/null 2>&1
+    rm -f -- "/opt/killbot/lua/\$domain.disabled" || return 1
 
     rm -f "/etc/nginx/sites-enabled/\$standard_conf.conf"
     ln -sf "/etc/nginx/sites-available/\$standard_conf" "/etc/nginx/sites-enabled/\$standard_conf"
@@ -4678,17 +4735,24 @@ ensite() {
     # Enable the killbot screen configuration
     echo "Killbot verification page for domain \$domain has been enabled."
     
-    check_apache_config
+    apache2ctl configtest || return 1
 
     # Restart Apache to apply changes
-    service apache2 reload
-    service nginx reload
+    kb_reload_site_service apache2 || return 1
+    reload_nginx_if_sites_changed "\$nginx_before" || return 1
     
 }
 
 # Function to disable killbot screen configuration
 dissite() {
     local domain=\$1
+    if kb_can_toggle_lua "\$domain"; then
+        command install -m 0644 /dev/null "/opt/killbot/lua/\$domain.disabled" || return 1
+        echo "KillBot screen disabled for \$domain."
+        return 0
+    fi
+    local nginx_before
+    nginx_before=\$(nginx_enabled_sites_hash) || return 1
     local killbot_conf="\$domain-killbot.conf"
     local standard_conf="\$domain.conf"
     
@@ -4706,11 +4770,11 @@ dissite() {
 
     disable_reverse_proxy_nginx "\$domain"
 
-    check_apache_config
+    apache2ctl configtest || return 1
 
     # Restart Apache to apply changes
-    service apache2 reload
-    service nginx reload
+    kb_reload_site_service apache2 || return 1
+    reload_nginx_if_sites_changed "\$nginx_before" || return 1
     echo "Killbot screen for domain \$domain has been disabled."
 }
 
@@ -4741,6 +4805,8 @@ install() {
 # kb remove {domain.ru} — fully remove the domain
 remove_domain() {
     local domain=\$1
+    local nginx_before
+    nginx_before=\$(nginx_enabled_sites_hash) || return 1
 
     if [ -z "\$domain" ]; then
         echo "Usage: \$0 remove domain"
@@ -4782,13 +4848,12 @@ remove_domain() {
         echo "Removed: /opt/killbot/ssl/\${domain}"
     fi
 
+    rm -f -- "/opt/killbot/lua/\$domain.disabled"
     if apache2ctl configtest >/dev/null 2>&1; then
-        service apache2 reload
+        kb_reload_site_service apache2
     fi
 
-    if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then
-        service nginx reload
-    fi
+    reload_nginx_if_sites_changed "\$nginx_before" || return 1
 
     echo "Domain \$domain removed."
 }
@@ -5083,6 +5148,21 @@ stop() {
     return 0
 }
 
+kb_log_site_action() {
+    printf '%s kb pid=%s action=%s domain=%s %s\n' \
+        "\$(date '+%F %T')" "\$\$" "\$1" "\$2" "\$3" \
+        >> /var/log/killbot/install_debug.log || true
+}
+
+kb_run_site_action() (
+    local action="\$1" domain="\$2" handler="\$3" rc
+    local apache2_reload=skipped nginx_reload=skipped
+    shift 3
+    kb_log_site_action "\$action" "\$domain" start
+    trap 'rc=\$?; kb_log_site_action "\$action" "\$domain" "exit_code=\$rc apache2=\$apache2_reload nginx=\$nginx_reload"' EXIT
+    "\$handler" "\$domain" "\$@"
+)
+
 # Command handling
 case "\$1" in
     reload)
@@ -5097,23 +5177,23 @@ case "\$1" in
         fi
         kb_require_domain "\$2"
         kb_require_ensite_opt "\$3"
-        ensite "\$2" "\$3"
+        kb_run_site_action ensite "\$2" ensite "\$3"
         ;;
     dissite)
         kb_require_one_domain "\$@"
-        dissite "\$2"
+        kb_run_site_action dissite "\$2" dissite
         ;;
     cert_del)
         kb_require_one_domain "\$@"
-        cert_del "\$2"
+        kb_run_site_action cert_del "\$2" cert_del
         ;;
     a2dissite)
         kb_require_one_domain "\$@"
-        a2dissite_domain "\$2"
+        kb_run_site_action a2dissite "\$2" a2dissite_domain
         ;;
     remove)
         kb_require_one_domain "\$@"
-        remove_domain "\$2"
+        kb_run_site_action remove "\$2" remove_domain
         ;;
     status|check)
         kb_require_no_args "\$@"
@@ -6072,12 +6152,15 @@ lua_paths=\$(make_lua_array "allowed_paths" "\$wlpath")
 lua_ips=\$(make_lua_array "allowed_ips" "\$wlip")
 
 subdomain_alias=""
+enable_proxy_vhosts=0
 if is_wildcard_cert "\$SSLCertificateFile"; then
     subdomain_alias="ServerAlias *.\$domain_without_www"
+    enable_proxy_vhosts=1
     echo "Wildcard certificate detected: \$SSLCertificateFile. Configuring Apache for all subdomains"
 
     log_file="/var/log/killbot/setup_killbot_reverse_proxy_\$(echo "\$domain_without_www" | sed 's/[^a-zA-Z0-9._-]/_/g').log"
-    nohup /opt/killbot/setup_killbot_reverse_proxy.sh "\$domain_without_www" -y >> "\$log_file" 2>&1 </dev/null &
+    KB_REVERSE_PROXY_CERT="\$SSLCertificateFile" KB_REVERSE_PROXY_KEY="\$SSLCertificateKeyFile" KB_REVERSE_PROXY_SERVER_IP="\$SERVER_IP" \
+        nohup /opt/killbot/setup_killbot_reverse_proxy.sh "\$domain_without_www" -y >> "\$log_file" 2>&1 </dev/null &
     echo "OK: setup_killbot_reverse_proxy started in background (log: \$log_file)"
 else
     echo "Wildcard certificate not detected. Removing killbot_revers files for \$domain_without_www"
@@ -6150,19 +6233,16 @@ kb_prepare_visit_log "/var/log/apache2/\${domain_without_www}.passed.access.log"
 
 #Updating apache443-killbot.sh
 sed -e "s|\*\*\*SubdomainAlias\*\*\*|\$subdomain_alias|g" -e "s|\*\*\*server_ip\*\*\*|\$SERVER_IP|g" -e "s|\*\*\*apache_script\*\*\*|\$apache_script|g" -e "s|\*\*\*SSLCertificateFile\*\*\*|\$SSLCertificateFile|g" -e "s|\*\*\*SSLCertificateKeyFile\*\*\*|\$SSLCertificateKeyFile|g"  /opt/killbot/apache443-killbot.sh > /opt/killbot/sh/\$domain_without_www-killbot.sh
-sed -e "s|\*\*\*SubdomainAlias\*\*\*|\$subdomain_alias|g" -e "s|\*\*\*server_ip\*\*\*|\$SERVER_IP|g" -e "s|\*\*\*SSLCertificateFile\*\*\*|\$SSLCertificateFile|g" -e "s|\*\*\*SSLCertificateKeyFile\*\*\*|\$SSLCertificateKeyFile|g"  /opt/killbot/apache443.sh > /opt/killbot/sh/\$domain_without_www.sh
 
 #Disable SSL if the domain does not have "www"
 # * must be escaped: sed treats it as "repeat", so ***www_ssl_on*** would stay in the file.
 if [[ "\$ip_without_www_list" == "\$ip_with_www_list" && -n "\$ip_without_www_list" ]]; then
     sed -i "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" /opt/killbot/sh/\$domain_without_www-killbot.sh
-    sed -i "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" /opt/killbot/sh/\$domain_without_www.sh
 else
     sed -i "s|\*\*\*www_ssl_on\*\*\*||g" /opt/killbot/sh/\$domain_without_www-killbot.sh
-    sed -i "s|\*\*\*www_ssl_on\*\*\*||g" /opt/killbot/sh/\$domain_without_www.sh
 fi
 
-sudo chmod +x /opt/killbot/sh/\$domain_without_www-killbot.sh /opt/killbot/sh/\$domain_without_www.sh
+sudo chmod +x /opt/killbot/sh/\$domain_without_www-killbot.sh
 
 #Determine the primary mirror based on the www variable
 if [ "\$www" -eq 0 ]; then
@@ -6173,42 +6253,96 @@ else
     secondary_domain="\$domain_without_www"
 fi
 
+kb_append_proxy_vhosts() {
+    local line backend proxy n=0
+    [[ -r /opt/killbot/killbot_revers ]] || return 0
+    while IFS= read -r line || [[ -n "\$line" ]]; do
+        line="\${line%%#*}"
+        line="\${line//[[:space:]]/}"
+        case "\$line" in
+            https://*|http://*) ;;
+            *:*) line="\${line#*:}" ;;
+        esac
+        backend="\${line#https://}"
+        backend="\${backend#http://}"
+        backend="\${backend%%/*}"
+        backend="\${backend,,}"
+        [[ "\$backend" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+\$ ]] || continue
+        n=\$((n + 1))
+        proxy="r\$n.\$domain_without_www"
+        printf '
+# %s -> https://%s
+server {
+    listen 80;
+    server_name %s;
+    return 301 https://\$host\$request_uri;
+}
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name %s;
+    ssl_certificate %s;
+    ssl_certificate_key %s;
+    location / {
+        proxy_pass https://%s;
+        proxy_ssl_server_name on;
+        proxy_ssl_name %s;
+        proxy_ssl_verify off;
+        proxy_set_header Host %s;
+        proxy_set_header X-Forwarded-Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+' "\$proxy" "\$backend" "\$proxy" "\$proxy" "\$SSLCertificateFile" "\$SSLCertificateKeyFile" \
+          "\$backend" "\$backend" "\$backend" || return 1
+        if [[ "\$n" -ge 6 ]]; then break; fi
+    done < /opt/killbot/killbot_revers
+}
+
 # Creating an Apache configuration file with KillBot support so that the site opens through the KillBot verification screen.
-output=\$(/opt/killbot/sh/\$domain_without_www-killbot.sh "\$domain_without_www" "\$main_domain" "\$secondary_domain" "\$backend_ip" "\$wlua" "\$wlpath" "\$wlip" "\$cdn_static" "\$cdn_domain" "\$cdn_paths" "\$https")
+nginx_stage=\$(mktemp "/etc/nginx/sites-available/\$domain_without_www.conf.XXXXXXXX") || exit 1
+if ! output=\$(KB_NGINX_OUTPUT="\$nginx_stage" /opt/killbot/sh/\$domain_without_www-killbot.sh "\$domain_without_www" "\$main_domain" "\$secondary_domain" "\$backend_ip" "\$wlua" "\$wlpath" "\$wlip" "\$cdn_static" "\$cdn_domain" "\$cdn_paths" "\$https"); then
+    rm -f -- "\$nginx_stage"
+    echo "\$output" >&2
+    exit 1
+fi
 
 if echo "\$output" | grep -q "created"; then
     echo "The Apache file with the KillBot screen on port 443 has been created."
 else
+    rm -f -- "\$nginx_stage"
     echo "Error: There is no confirmation of file creation in the script output."
     echo "Script output: \$output"
     exit 1
 fi
 
-# Creating an Apache configuration file without KillBot support - simple proxying.
-#output=\$(/opt/killbot/apache443.sh "\$domain_without_www" "\$backend_ip" "\$folder")
-output=\$(/opt/killbot/sh/\$domain_without_www.sh "\$domain_without_www" "\$main_domain" "\$secondary_domain" "\$backend_ip" "\$https")
-
-
-if echo "\$output" | grep -q "created"; then
-    echo "The Apache file without KillBot on port 443 has been created."
+if [[ "\$enable_proxy_vhosts" -eq 1 ]]; then
+    kb_append_proxy_vhosts >> "\$nginx_stage" || { rm -f -- "\$nginx_stage"; exit 1; }
+fi
+nginx_target="/etc/nginx/sites-available/\$domain_without_www.conf"
+if cmp -s "\$nginx_stage" "\$nginx_target"; then
+    rm -f -- "\$nginx_stage"
 else
-    echo "Error: There is no confirmation of file creation in the script output."
-    echo "Script output: \$output"
-    exit 1
+    chmod 644 "\$nginx_stage" && mv -fT -- "\$nginx_stage" "\$nginx_target" || exit 1
 fi
 
-# Disable SSL if the domain does not have www.
-# Same escaped pattern as above: an unescaped * does not match the placeholder.
-if [[ "\$ip_without_www_list" == "\$ip_with_www_list" && -n "\$ip_without_www_list" ]]; then
-    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|\*\*\*www_ssl_on\*\*\*|SSLEngine on|g" || exit 1
-else
-    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|\*\*\*www_ssl_on\*\*\*||g" || exit 1
-fi
+# Migrate separate KillBot proxy vhosts to the blocks in the site's main config.
+for proxy_index in {1..6}; do
+    proxy="r\$proxy_index.\$domain_without_www"
+    for old_conf in "000-\$proxy.conf" "\$proxy.conf"; do
+        legacy="/etc/nginx/sites-enabled/\$old_conf"
+        if grep -Fq "# \$proxy -> https://" "/etc/nginx/sites-available/\$old_conf" 2>/dev/null ||
+            { [[ "\$old_conf" == 000-* ]] && [[ -L "\$legacy" ]]; }; then
+            rm -f -- "\$legacy" "/etc/nginx/sites-available/\$old_conf" || exit 1
+        fi
+    done
+done
 
 if [ "\$backend_ip" != "localhost" ]; then
     echo "The Apache server for the site \$domain_without_www is configured as a reverse proxy to IP=\$backend_ip"
     kb_sed_file "/etc/apache2/sites-available/\$domain_without_www-killbot.conf" -e "s|#Define PROXY_ENABLE|Define PROXY_ENABLE|g"
-    kb_sed_file "/etc/apache2/sites-available/\$domain_without_www.conf" -e "s|#Define PROXY_ENABLE|Define PROXY_ENABLE|g"
 else
     echo "The Apache server for the site \$domain_without_www is configured to the localhost directory \$folder"
 fi
@@ -6234,7 +6368,7 @@ else
 fi
 
 sudo rm -f /etc/apache2/sites-enabled/\$domain_without_www-killbot.conf
-sudo rm -f /etc/apache2/sites-enabled/\$domain_without_www.conf
+sudo rm -f -- "\$FILE2" || exit 1
 sudo rm -f /etc/nginx/sites-enabled/\$domain_without_www.conf
 
 sudo a2dissite "\$domain_without_www"
@@ -6299,6 +6433,9 @@ kb_apply_service_config() {
 kb_apply_service_config apache2 "\$CURRENT_APACHE_HASH" "\$NEW_APACHE_HASH" || exit 1
 kb_apply_service_config nginx "\$CURRENT_NGINX_HASH" "\$NEW_NGINX_HASH" || exit 1
 
+# Remove the retired Apache vhost only after the new configuration is applied.
+sudo rm -f -- "/etc/apache2/sites-available/\$domain_without_www.conf" || exit 1
+
 if [ "\$backend_ip" != "localhost" ]; then
     POSTROUTING_FILE="/opt/killbot/postrouting.txt"
     touch "\$POSTROUTING_FILE" 2>/dev/null || true
@@ -6310,6 +6447,8 @@ if [ "\$backend_ip" != "localhost" ]; then
     fi
 fi
 
+
+rm -f -- "/opt/killbot/lua/\$domain_without_www.disabled" || exit 1
 
 if [ "\$backend_ip" != "localhost" ]; then
     echo "Success: Killbot configuration with verification page for domain \$domain_without_www is configured as a reverse proxy to IP=\$backend_ip"
@@ -7729,7 +7868,7 @@ if (!\$type) {
 }
 
 if (\$type=="v"){
-    echo "4.05";
+    echo "4.06";
     exit;
 }
 
