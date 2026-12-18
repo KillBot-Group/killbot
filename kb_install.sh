@@ -1120,8 +1120,8 @@ kb_write_block_hidden_files_snippet() {
     sudo mkdir -p /etc/nginx/snippets
     sudo tee /etc/nginx/snippets/block-hidden-files.conf >/dev/null << 'EOF'
 # Block hidden files and directories, including nested paths.
-# Keep ACME challenges, Bitrix .default and .tmb folders, and .json paths accessible.
-location ~ (^|/)\.(?!well-known(?:/|$)|default(?:/|$)|json(?:/|$)|tmb(?:/|$)) {
+# Keep ACME challenges, Bitrix .default and .tmb folders, and .json and .xml paths accessible.
+location ~ (^|/)\.(?!well-known(?:/|$)|default(?:/|$)|json(?:/|$)|xml(?:/|$)|tmb(?:/|$)) {
     return 403;
 }
 EOF
@@ -2513,15 +2513,21 @@ FILE="/opt/killbot/update-symmetric-ip.sh"
         exit 1
     fi
 
+# Stage the probe on the same filesystem so running checks can finish using
+# their existing script while new calls start using the updated version.
 FILE="/opt/killbot/check_host_curl.sh"
-    kb_download "$FILE" "sh/check_host_curl.sh"
-    
-    if [ $? -eq 0 ]; then
-        echo "The check_host_curl.sh has been successfully loaded."
-    else
-        echo "Error loading the check_host_curl.sh."
-        exit 1
-    fi
+kb_check_host_tmp=$(mktemp "/opt/killbot/.check_host_curl.XXXXXXXX") || exit 1
+if kb_download "$kb_check_host_tmp" "sh/check_host_curl.sh" \
+    && bash -n "$kb_check_host_tmp" \
+    && chown root:root "$kb_check_host_tmp" \
+    && chmod 0755 "$kb_check_host_tmp" \
+    && mv -fT -- "$kb_check_host_tmp" "$FILE"; then
+    echo "The check_host_curl.sh has been successfully loaded."
+else
+    rm -f -- "$kb_check_host_tmp"
+    echo "Error loading the check_host_curl.sh." >&2
+    exit 1
+fi
 
 FILE="/opt/killbot/read_apache_log.sh"
     kb_download "$FILE" "sh/read_apache_log.sh"
@@ -5954,6 +5960,7 @@ if [[ "\$need_le_cert" -eq 1 ]]; then
         exit 1
     fi
 
+    sudo ln -sf /etc/nginx/sites-available/\$domain_without_www.conf /etc/nginx/sites-enabled/ || exit 1
     nginx_check=\$(sudo nginx -t 2>&1)
 
     if echo "\$nginx_check" | grep -q "test is successful"; then
@@ -5963,16 +5970,17 @@ if [[ "\$need_le_cert" -eq 1 ]]; then
         exit 1
     fi
     
-    sudo a2ensite "\$domain_without_www-le"
-    sudo ln -sf /etc/nginx/sites-available/\$domain_without_www.conf /etc/nginx/sites-enabled/
+    sudo a2ensite "\$domain_without_www-le" || exit 1
+    for kb_acme_site in "\$domain_without_www" "\$domain_without_www-killbot"; do
+        if [ -e "/etc/apache2/sites-enabled/\$kb_acme_site.conf" ]; then
+            sudo a2dissite "\$kb_acme_site" || exit 1
+        fi
+    done
+    kb_systemctl_retry reload apache2 || exit 1
+    kb_systemctl_retry reload nginx || exit 1
 
-    sudo a2dissite "\$domain_without_www"
-    sudo a2dissite "\$domain_without_www-killbot"    
-    sudo systemctl reload apache2
-    sudo systemctl nginx reload
+    echo "The HTTP-01 configuration for \$domain_without_www is active."
 
-    echo "The site \$domain_without_www-le has been successfully enabled and Apache has been restarted."
-    
     sudo rm -rf /etc/letsencrypt/live/"\$domain_without_www"\*
     sudo rm -rf /etc/letsencrypt/archive/"\$domain_without_www"\*
     sudo rm -rf /etc/letsencrypt/renewal/"\$domain_without_www"\*.conf
@@ -7868,7 +7876,7 @@ if (!\$type) {
 }
 
 if (\$type=="v"){
-    echo "4.06";
+    echo "4.07";
     exit;
 }
 
