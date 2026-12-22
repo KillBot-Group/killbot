@@ -389,21 +389,37 @@ kb_apache_restart() {
 }
 
 kb_php_install_extensions() {
-    local series="$1"
-    local pkg
-    for pkg in \
-        "php${series}-mbstring" \
-        "php${series}-xml" \
-        "php${series}-mysql" \
-        "php${series}-zip" \
-        "php${series}-gd" \
-        "php${series}-curl"
-    do
-        sudo apt-get install -y "$pkg"
+    local series="$1" pkg simulation status
+    local -a modules=(mbstring xml mysqli pdo_mysql gd curl)
+    local -a missing=()
+    for pkg in mbstring xml mysql gd curl; do
+        if ! dpkg-query -W -f='${Status}' "php${series}-$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+            missing+=("php${series}-$pkg")
+        fi
     done
-    sudo apt-get install -y "php${series}-json" 2>/dev/null || true
+    if (( ${#missing[@]} )); then
+        sudo apt-get install -y "${missing[@]}" || return $?
+    fi
+
+    # Noble PPA builds can require a libzip ABI unavailable on interim Ubuntu.
+    # KillBot uses the zip/unzip utilities independently of this PHP extension.
+    pkg="php${series}-zip"
+    if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx 'install ok installed'; then
+        modules+=(zip)
+    elif simulation="$(LC_ALL=C apt-get -s install "$pkg" 2>&1)"; then
+        sudo apt-get install -y "$pkg" || return $?
+        modules+=(zip)
+    else
+        status=$?
+        printf '%s\n' "$simulation" >&2
+        if [[ "$simulation" == *"Depends: libzip"* && "$simulation" == *"not installable"* ]]; then
+            echo "WARNING: skipping optional $pkg because its libzip dependency is unavailable. Ubuntu $OS_VERSION." >&2
+        else
+            return "$status"
+        fi
+    fi
     if [ -x /usr/sbin/phpenmod ]; then
-        sudo phpenmod -v "$series" mbstring xml mysqli pdo_mysql zip gd curl 2>/dev/null || true
+        sudo phpenmod -v "$series" "${modules[@]}"
     fi
 }
 
@@ -443,6 +459,7 @@ kb_install_patched_php() {
         if [[ -n "$series" ]] && kb_php_apache_module_ready "$series"; then
             KB_PHP_SERIES="$series"
             echo "PHP ${php_ver} is already patched for PHP2Shell (CVE-2026-109618 / CVE-2026-109619). Skipping PHP repo and reinstall."
+            kb_php_install_extensions "$series" || exit $?
             kb_php_disable_jit "$series"
             kb_php_enable_apache_module "$series"
             kb_php_remove_other_mod_packages "$series"
@@ -473,7 +490,7 @@ kb_install_patched_php() {
 
     sudo apt-get install -y "php${series}" "php${series}-cli" "libapache2-mod-php${series}"
     kb_php_use_cli "$series"
-    kb_php_install_extensions "$series"
+    kb_php_install_extensions "$series" || exit $?
     kb_php_disable_jit "$series"
     kb_apache_unfreeze_service
     kb_php_enable_apache_module "$series"
@@ -7876,7 +7893,7 @@ if (!\$type) {
 }
 
 if (\$type=="v"){
-    echo "4.07";
+    echo "4.08";
     exit;
 }
 
